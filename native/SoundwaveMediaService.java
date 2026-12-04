@@ -5,6 +5,11 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -38,6 +43,7 @@ import com.google.common.util.concurrent.SettableFuture;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -116,6 +122,8 @@ public class SoundwaveMediaService extends MediaLibraryService {
     private static final String PREFS_STATE = "soundwave_player";
     private static final int STATE_MAX_ITEMS = 300;
     private static final long SAVE_EVERY_MS = 10_000;
+    private long lastNativeSavedAt = 0;
+    private long lastLoadedStateAt = 0;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable periodicSave = new Runnable() {
         @Override public void run() {
@@ -209,6 +217,8 @@ public class SoundwaveMediaService extends MediaLibraryService {
                     mainHandler.postDelayed(periodicSave, SAVE_EVERY_MS);
                 } else {
                     saveState();
+                    // v135: wypchnij bieżący stan z auta do WebView, jeśli aplikacja na telefonie żyje
+                    SoundwaveAuth.pushNativeToWebView(SoundwaveMediaService.this, webViewRef.get());
                     mainHandler.postDelayed(idleStop, IDLE_STOP_MS);
                 }
             }
@@ -255,6 +265,7 @@ public class SoundwaveMediaService extends MediaLibraryService {
         mainHandler.removeCallbacks(periodicSave);
         mainHandler.removeCallbacks(idleStop);
         saveState();
+        SoundwaveAuth.pushNativeToWebView(this, webViewRef.get());
         if (session != null) { session.release(); session = null; }
         if (player != null) { player.release(); player = null; }
         cancelMediaNotification();
@@ -264,7 +275,7 @@ public class SoundwaveMediaService extends MediaLibraryService {
 
     // ── Budowanie pozycji ──────────────────────────────────────────────────
     private MediaItem folder(String id, String title) {
-        return folder(id, title, null, null, false);
+        return folder(id, title, null, null, false, null);
     }
 
     /**
@@ -273,6 +284,11 @@ public class SoundwaveMediaService extends MediaLibraryService {
      */
     private MediaItem folder(String id, String title, @Nullable String subtitle,
                              @Nullable String artwork, boolean grid) {
+        return folder(id, title, subtitle, artwork, grid, null);
+    }
+
+    private MediaItem folder(String id, String title, @Nullable String subtitle,
+                             @Nullable String artwork, boolean grid, @Nullable String fallbackColor) {
         Bundle extras = new Bundle();
         extras.putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, grid
                 ? MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM
@@ -286,10 +302,58 @@ public class SoundwaveMediaService extends MediaLibraryService {
                 .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
                 .setExtras(extras);
         if (subtitle != null && !subtitle.isEmpty()) md.setSubtitle(subtitle);
-        if (artwork != null && artwork.startsWith("http")) md.setArtworkUri(Uri.parse(artwork));
+        if (artwork != null && artwork.startsWith("http")) {
+            md.setArtworkUri(Uri.parse(artwork));
+        } else if (fallbackColor != null) {
+            // Kafelki siatki bez okładki pokazują w Android Auto znak ostrzegawczy (!) —
+            // dla pustych playlist / braku miniatury generujemy lekki kafel w kolorze playlisty.
+            byte[] png = makeColorTilePng(fallbackColor);
+            if (png != null) md.setArtworkData(png, MediaMetadata.PICTURE_TYPE_FRONT_COVER);
+        }
         MediaItem item = new MediaItem.Builder().setMediaId(id).setMediaMetadata(md.build()).build();
         itemById.put(id, item);
         return item;
+    }
+
+    /** Generuje małą (~1-2 KB) kwadratową okładkę PNG w kolorze playlisty z ikoną nuty. */
+    @Nullable
+    private static byte[] makeColorTilePng(@Nullable String hexColor) {
+        try {
+            int accent;
+            try {
+                accent = (hexColor != null && hexColor.startsWith("#"))
+                        ? Color.parseColor(hexColor) : Color.parseColor("#6ee7b7");
+            } catch (Exception e) {
+                accent = Color.parseColor("#6ee7b7");
+            }
+            int size = 192;
+            Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            // Ciemne tło z delikatnym zafarbem koloru playlisty
+            int bg = Color.rgb(
+                    (Color.red(accent) * 35 + 17 * 220) / 255,
+                    (Color.green(accent) * 35 + 17 * 220) / 255,
+                    (Color.blue(accent) * 35 + 24 * 220) / 255);
+            c.drawColor(bg);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setColor(Color.argb(64, Color.red(accent), Color.green(accent), Color.blue(accent)));
+            c.drawRoundRect(new RectF(24, 24, size - 24, size - 24), 28, 28, p);
+            // Prosta geometryczna podwójna nuta w kolorze akcentu
+            p.setColor(accent);
+            p.setStyle(Paint.Style.FILL);
+            c.drawOval(new RectF(56, 118, 86, 140), p);
+            c.drawOval(new RectF(108, 108, 138, 130), p);
+            c.drawRect(78, 60, 86, 130, p);
+            c.drawRect(130, 50, 138, 120, p);
+            p.setStrokeWidth(11);
+            c.drawLine(78, 64, 138, 54, p);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.PNG, 90, bos);
+            bmp.recycle();
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private MediaItem info(String id, String title) {
@@ -401,7 +465,11 @@ public class SoundwaveMediaService extends MediaLibraryService {
             for (SoundwaveApi.Mix m : api.mixes()) {
                 if (m.tracks.isEmpty()) continue;
                 String id = PREFIX_MIX + m.id;
-                out.add(folder(id, m.name, m.desc, m.tracks.get(0).thumbnail, false));
+                String art = null;
+                for (SoundwaveApi.Track mt : m.tracks) {
+                    if (mt.thumbnail != null && mt.thumbnail.startsWith("http")) { art = mt.thumbnail; break; }
+                }
+                out.add(folder(id, m.name, m.desc, art, false, "#a78bfa"));
                 // Lista utworów miksu jest już w odpowiedzi — zapamiętujemy, żeby
                 // wejście w miks nie pytało serwera drugi raz
                 List<MediaItem> kids = new ArrayList<>();
@@ -419,8 +487,14 @@ public class SoundwaveMediaService extends MediaLibraryService {
                     : ImmutableList.of(info("pusty-miks", "Miks jest pusty"));
         } else if (NODE_PLAYLISTS.equals(parentId)) {
             for (SoundwaveApi.Playlist p : api.playlists()) {
+                String art = null;
+                if (p.hasCustomCover) {
+                    art = api.playlistCoverUrl(p.id);
+                } else if (p.thumbnail != null && p.thumbnail.startsWith("http")) {
+                    art = p.thumbnail;
+                }
                 out.add(folder(PREFIX_PLAYLIST + p.id, p.name,
-                        p.trackCount + " utw.", null, false));
+                        p.trackCount + " utw.", art, false, p.coverColor));
             }
             if (out.isEmpty()) out.add(info("brak-playlist", "Brak playlist"));
         } else if (NODE_LIKED.equals(parentId)) {
@@ -610,11 +684,13 @@ public class SoundwaveMediaService extends MediaLibraryService {
             if (outIdx < 0) return;
             long pos = player.getPlaybackState() == Player.STATE_ENDED
                     ? 0 : Math.max(0, player.getCurrentPosition());
+            long now = System.currentTimeMillis();
             JSONObject st = new JSONObject();
-            st.put("savedAt", System.currentTimeMillis());
+            st.put("savedAt", now);
             st.put("index", outIdx);
             st.put("positionMs", pos);
             st.put("items", items);
+            lastNativeSavedAt = now;
             stateStore().edit().putString("state", st.toString()).apply();
         } catch (Exception e) {
             Log.w(TAG, "saveState: " + e);
@@ -728,9 +804,13 @@ public class SoundwaveMediaService extends MediaLibraryService {
             // dla niego nie wczytujemy sesji, inaczej każde takie połączenie
             // budziło serwis z utworem gotowym do pokazania jako kolejna karta.
             if (fromSystemUi(s, controller)) return;
-            if (player == null || player.getMediaItemCount() > 0) return;
+            if (player == null || player.isPlaying()) return;
             ResumeState st = loadResumeState();
             if (st == null) return;
+            // Jeśli odtwarzacz ma już kolejkę (np. serwis przeżył w pamięci między jazdami),
+            // podmieniamy ją tylko wtedy, gdy telefon zapisał nowszą sesję niż auto.
+            if (player.getMediaItemCount() > 0 && st.savedAt <= Math.max(lastLoadedStateAt, lastNativeSavedAt)) return;
+            lastLoadedStateAt = st.savedAt;
             player.setMediaItems(st.items, st.index, st.positionMs);
             Log.d(TAG, "Wczytano ostatnią sesję: " + st.items.size() + " utw., pozycja "
                     + st.index + " @ " + st.positionMs + " ms");
