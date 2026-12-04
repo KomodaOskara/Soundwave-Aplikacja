@@ -26,10 +26,16 @@ public class SoundwaveApi {
     private static final String TAG = "SoundwaveApi";
 
     public static class Playlist {
-        public final String id, name;
+        public final String id, name, thumbnail, coverColor;
         public final int trackCount;
-        Playlist(String id, String name, int trackCount) {
-            this.id = id; this.name = name; this.trackCount = trackCount;
+        public final boolean hasCustomCover;
+        Playlist(String id, String name, int trackCount, String thumbnail, String coverColor, boolean hasCustomCover) {
+            this.id = id;
+            this.name = name;
+            this.trackCount = trackCount;
+            this.thumbnail = thumbnail;
+            this.coverColor = coverColor;
+            this.hasCustomCover = hasCustomCover;
         }
     }
 
@@ -60,6 +66,12 @@ public class SoundwaveApi {
         String path = trackId.startsWith("local_") ? "/api/stream/local/" : "/api/stream/";
         return SoundwaveAuth.api(ctx) + path + enc(trackId)
                 + "?t=" + enc(SoundwaveAuth.token(ctx));
+    }
+
+    /** Adres binarnej własnej okładki playlisty z tokenem (dla Android Auto). */
+    public String playlistCoverUrl(String playlistId) {
+        return SoundwaveAuth.api(ctx) + "/api/playlists/" + enc(playlistId)
+                + "/cover?t=" + enc(SoundwaveAuth.token(ctx));
     }
 
     private static String enc(String s) {
@@ -95,10 +107,15 @@ public class SoundwaveApi {
             JSONArray arr = new JSONArray(get("/api/playlists"));
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
+                boolean hasCustom = o.optBoolean("has_custom_cover",
+                        !o.optString("custom_cover", "").isEmpty());
                 out.add(new Playlist(
                         String.valueOf(o.optInt("id")),
                         o.optString("name", "Playlista"),
-                        o.optInt("track_count", 0)));
+                        o.optInt("track_count", 0),
+                        o.optString("thumbnail", ""),
+                        o.optString("cover_color", "#6ee7b7"),
+                        hasCustom));
             }
         } catch (Exception e) {
             Log.w(TAG, "playlists(): " + e);
